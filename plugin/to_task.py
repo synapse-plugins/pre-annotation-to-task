@@ -1,407 +1,250 @@
-import copy
-import os
-import re
-from collections import defaultdict
-from urllib.parse import urlparse
+"""To task action for pre-annotation-to-task-v2."""
 
-import requests
-from synapse_sdk.utils.converters.coco.to_dm import COCOToDMConverter
+from __future__ import annotations
+
+from typing import Any
+
+from synapse_sdk.plugins.actions.to_task import ToTaskAction, ToTaskMethod
+from synapse_sdk.plugins.actions.to_task.context import ToTaskContext
 from synapse_sdk.utils.converters.dm.to_v1 import DMV2ToV1Converter
-from synapse_sdk.utils.converters.pascal.to_dm import PascalToDMConverter
-from synapse_sdk.utils.converters.yolo.to_dm import YOLOToDMConverter
+
+from .inference_params_registry import InferenceParamsBuilderRegistry
+from .registry import ConverterRegistry
+from .utils.file_manager import FileManager
+
+# Schema to log event name mapping
+_SCHEMA_LOG_EVENTS = {
+    "yolo": "conversion_yolo_processing",
+    "coco": "conversion_coco_processing",
+    "pascal": "conversion_pascal_processing",
+    "dm_schema_ver_1": "conversion_dm_v1_processing",
+    "dm_schema_ver_2": "conversion_dm_v2_processing",
+    "sonar": "conversion_sonar_processing",
+    "ke": "conversion_ke_processing",
+}
 
 
-class AnnotationToTask:
-    def __init__(self, run, *args, **kwargs):
-        """Initialize the plugin task pre annotation action class.
+class ToTask(ToTaskAction):
+    """To task action for pre-annotation-to-task-v2.
 
-        Args:
-            run: Plugin run object.
+    Converts annotation data from various formats (YOLO, COCO, Pascal, DM Schema v1/v2)
+    to the DM v1 format used by the Synapse platform.
+    """
+
+    action_name = "to_task"
+
+    # SYN-7198 — FILE 방식의 배치 윈도우 크기를 사용자에게 노출하지 않고(ui_schema 미포함)
+    # 코드로 고정한다. SDK PrepareStep 이 context.params['batch_size'] 를 읽어 사용한다.
+    # INFERENCE 방식에는 적용하지 않는다 — 추론 배치 크기는 모델 capacity 를 아는
+    # pre-processor 의 serve_options.batch.max_batch_size 를 따른다.
+    _FIXED_BATCH_SIZE = 10
+
+    def __init__(self, *args, **kwargs) -> None:
+        """Initialize the ToTask action with a file manager."""
+        super().__init__(*args, **kwargs)
+        self._file_manager = FileManager()
+
+    def create_context(self) -> ToTaskContext:
+        """Seed the context, pinning a fixed (hidden) batch window size for FILE.
+
+        ``batch_size`` is intentionally not exposed in ``config.yaml`` ui_schema.
+        For the **FILE** method it is forced here so file-conversion jobs always
+        batch at a fixed window — the SDK ``PrepareStep`` reads
+        ``context.params['batch_size']``.
+
+        For the **INFERENCE** method it is *not* injected: inference batch size
+        follows the pre-processor's ``serve_options.batch.max_batch_size``
+        (the model's serve capacity), resolved by the SDK ``PrepareStep``.
         """
-        self.run = run
+        context = super().create_context()
+        if context.params.get("method") == ToTaskMethod.FILE:
+            context.params["batch_size"] = self._FIXED_BATCH_SIZE
+        # SYN-7340 — config custom param ``schema_to_convert`` 이 ``any`` 이면 임의 스키마
+        # 데이터로 간주하여, SDK 가 backend 에 ``?schema=any`` 로 제출해 DM 스키마 검증을
+        # 스킵하도록 top-level ``schema`` 를 세팅한다. SDK AnnotateTaskDataStep 이 이 값을
+        # 읽어 ``any`` 일 때만 쿼리 파라미터를 전송한다.
+        pre_processor_params = context.params.get("pre_processor_params") or {}
+        if pre_processor_params.get("schema_to_convert") == "any":
+            context.params["schema"] = "any"
+        return context
 
     def convert_data_from_file(
         self,
         primary_file_url: str,
-        primary_file_original_name: str,
+        primary_file_name: str | None,
         data_file_url: str,
-        data_file_original_name: str,
-    ) -> dict:
-        """Convert the data from a file to a task object.
+        data_file_name: str | None,
+        task_data: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Convert file-based data into task data payload.
 
         Args:
-            primary_file_url (str): primary file url.
-            primary_file_original_name (str): primary file original name.
-            data_file_url (str): data file url.
-            data_file_original_name (str): data file original name.
+            primary_file_url: URL of the primary file (e.g., image).
+            primary_file_name: Original name of the primary file.
+            data_file_url: URL of the annotation data file.
+            data_file_name: Original name of the annotation data file.
+            task_data: Optional task payload for additional context.
 
         Returns:
-            dict: The converted data.
+            dict[str, Any]: The converted data in DM v1 format.
         """
-        # Branch logics by Schema to convert (yolo, coco, pascal, dm_schema_ver_1, dm_schema_ver_2)
-        schema_to_convert = self.run.context.get('params').get('pre_processor_params').get('schema_to_convert')
+        params = self.context.params.get("pre_processor_params", {})
+        schema_to_convert = params.get("schema_to_convert")
 
-        project_base_path = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        temp_path = f'{project_base_path}/temp/'
+        # SYN-7340 — ``any`` 는 임의 스키마 pass-through: DM 변환 없이 원본 데이터 파일을
+        # 그대로 task data 로 사용한다. SDK 가 ``?schema=any`` 로 제출해 backend DM 스키마
+        # 검증도 스킵되므로, 여기서는 변환/정규화 없이 raw JSON 을 반환한다.
+        if schema_to_convert == "any":
+            try:
+                return self._file_manager.download_json(data_file_url)
+            except Exception as e:
+                self.ctx.log(
+                    "conversion_file_failed",
+                    {"error": str(e)},
+                )
+                raise
 
-        if schema_to_convert == 'yolo':
-            yolo_class_names = self.run.context.get('params').get('pre_processor_params').get('yolo_class_names')
-            yolo_class_names = yolo_class_names.replace(' ', '').split(',')
-            converted_data = self._convert_yolo(primary_file_url, data_file_url, temp_path, yolo_class_names)
-        elif schema_to_convert == 'coco':
-            converted_data = self._convert_coco(
-                primary_file_url, primary_file_original_name, data_file_url, data_file_original_name, temp_path
-            )
-        elif schema_to_convert == 'pascal':
-            converted_data = self._convert_pascal(primary_file_url, data_file_url, temp_path)
-        elif schema_to_convert == 'dm_schema_ver_1':
-            converted_data = self._convert_dm_schema_v1(data_file_url)
-        elif schema_to_convert == 'dm_schema_ver_2':
-            converted_data = self._convert_dm_schema_v2(data_file_url)
+        # Log schema-specific processing message
+        if schema_to_convert in _SCHEMA_LOG_EVENTS:
+            self.ctx.log(_SCHEMA_LOG_EVENTS[schema_to_convert], {})
         else:
-            raise ValueError(f'Unsupported schema_to_convert: {schema_to_convert}')
+            self.ctx.log(
+                "conversion_unsupported_schema",
+                {"schema": schema_to_convert},
+            )
 
-        return converted_data
-
-    def _convert_yolo(self, primary_file_url: str, data_file_url: str, temp_path: str, class_names: list) -> dict:
-        """Convert YOLO format to DM format."""
-        temp_primary_file_path = f'{temp_path}/images/'
-        temp_data_file_path = f'{temp_path}/labels/'
-
-        # Create temp_path directory if not exists
-        os.makedirs(temp_path, exist_ok=True)
-        os.makedirs(temp_primary_file_path, exist_ok=True)
-        os.makedirs(temp_data_file_path, exist_ok=True)
-
-        # Save primary file to temp path
-        primary_filename = os.path.basename(urlparse(primary_file_url).path) or 'primary_file'
-        base_name = os.path.splitext(primary_filename)[0]
-        primary_file_path = os.path.join(temp_primary_file_path, primary_filename)
-
-        response = requests.get(primary_file_url)
-        response.raise_for_status()
-        with open(primary_file_path, 'wb') as f:
-            f.write(response.content)
-
-        # Save data file to temp path with same base name as primary file
-        data_extension = os.path.splitext(os.path.basename(urlparse(data_file_url).path))[1] or '.txt'
-        data_filename = f'{base_name}{data_extension}'
-        data_file_path = os.path.join(temp_data_file_path, data_filename)
-
-        response = requests.get(data_file_url)
-        response.raise_for_status()
-        data_file_content = response.content.decode('utf-8').splitlines()
-
-        with open(primary_file_path, 'r') as f:
-            yolo_to_dm_converter = YOLOToDMConverter(temp_path, False, True, class_names)
-            converted_data = yolo_to_dm_converter.convert_single_file(data_file_content, f)
-
-        # Delete temp files
         try:
-            if os.path.exists(primary_file_path):
-                os.remove(primary_file_path)
-            if os.path.exists(data_file_path):
-                os.remove(data_file_path)
-            # Remove temp directory if empty
-            if os.path.exists(temp_path) and not os.listdir(temp_path):
-                os.rmdir(temp_path)
-        except OSError:
-            pass  # Ignore cleanup errors
+            converter = ConverterRegistry.get_converter(
+                schema_to_convert, self._file_manager
+            )
+            result = converter.convert(
+                primary_file_url,
+                primary_file_name or "",
+                data_file_url,
+                data_file_name or "",
+                params,
+            )
+            return result
+        except Exception as e:
+            self.ctx.log(
+                "conversion_file_failed",
+                {"error": str(e)},
+            )
+            raise
 
-        # Convert converted_data to DM Ver 1
-        dm_v2_to_v1_converter = DMV2ToV1Converter()
-        converted_data = dm_v2_to_v1_converter.convert(converted_data['dm_json'])
-        return converted_data
+    def convert_data_from_inference(
+        self,
+        inference_data: Any,
+        task_data: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Convert inference output into task data payload.
 
-    def _convert_coco(
+        Args:
+            inference_data: Raw output returned by the pre-processor.
+            task_data: Optional task payload for additional context.
+
+        Returns:
+            dict[str, Any]: The converted data in DM v1 format.
+        """
+        self.ctx.log("conversion_dm_v2_processing", {})
+
+        try:
+            dm_v2_to_v1_converter = DMV2ToV1Converter()
+            result = dm_v2_to_v1_converter.convert(inference_data)
+            # SYN-7201 — 추론 실패 시 response data 가 비어있으면 변환 결과의 annotations 가
+            # 비게 된다. 이를 그대로 submit 하면 백엔드가 annotations 를 필수로 요구해 400
+            # ("이 필드는 필수 항목입니다.") 이 발생한다. 빈 결과는 작업에 업데이트하지 않고
+            # 추론 실패로 기록되도록 예외를 발생시킨다 (SDK per-item isolation 이 실패 집계).
+            if not result.get("annotations"):
+                raise ValueError(
+                    "추론 결과가 비어있습니다 — 변환된 annotation 이 없어 작업 업데이트를 건너뜁니다 (추론 실패). "
+                    "/ Inference returned no annotations; task update skipped (inference failed)."
+                )
+            return result
+        except Exception as e:
+            self.ctx.log(
+                "conversion_inference_failed",
+                {"error": str(e)},
+            )
+            raise
+
+    def setup_inference_params(
         self,
         primary_file_url: str,
-        primary_file_original_name: str,
-        data_file_url: str,
-        data_file_original_name: str,
-        temp_path: str,
-    ) -> dict:
-        """Convert COCO format to DM format."""
-        temp_primary_file_path = f'{temp_path}/images/'
-        temp_data_file_path = f'{temp_path}/labels/'
+        primary_file_name: str | None,
+        data_files: list[dict[str, Any]],
+        *,
+        model_id: int | None = None,
+        pre_processor_params: dict[str, Any] | None = None,
+        pre_processor_config: dict[str, Any] | None = None,
+        task_data: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Build params dict for inference request to serve application.
 
-        # Create temp_path directory if not exists
-        os.makedirs(temp_path, exist_ok=True)
-        os.makedirs(temp_primary_file_path, exist_ok=True)
-        os.makedirs(temp_data_file_path, exist_ok=True)
+        Override to customize the entire ``params`` field of the inference
+        request payload sent to the pre-processor.
 
-        # Save primary file to temp path
-        primary_filename = os.path.basename(urlparse(primary_file_url).path) or 'primary_file'
-        base_name = os.path.splitext(primary_filename)[0]
-        primary_file_path = os.path.join(temp_primary_file_path, primary_filename)
+        Args:
+            primary_file_url: URL of the primary file.
+            primary_file_name: Original name of the primary file.
+            data_files: Non-primary file info list, each with:
+                - url: File URL
+                - file_name: Original filename
+                - specification_name: File specification name
+            model_id: Model ID from ToTaskParams.
+            pre_processor_params: Pre-processor parameters from ToTaskParams.
+            pre_processor_config: Pre-processor plugin release config dict
+                (e.g. code, actions, required_resources).
+            task_data: Optional task payload for additional context.
 
-        response = requests.get(primary_file_url)
-        response.raise_for_status()
-        with open(primary_file_path, 'wb') as f:
-            f.write(response.content)
+        Returns:
+            The entire params dict for the inference request payload.
+        """
+        data_type = (pre_processor_config or {}).get("data_type")
+        json_payload = self._build_json_payload(
+            data_type, primary_file_url, pre_processor_params
+        )
 
-        # Save data file to temp path with same base name as primary file
-        data_extension = os.path.splitext(os.path.basename(urlparse(data_file_url).path))[1] or '.txt'
-        data_filename = f'{base_name}{data_extension}'
-        data_file_path = os.path.join(temp_data_file_path, data_filename)
-
-        response = requests.get(data_file_url)
-        response.raise_for_status()
-        data_file_content = response.json()
-
-        with open(primary_file_path, 'r') as f:
-            yolo_to_dm_converter = COCOToDMConverter(temp_path, False, True)
-            converted_data = yolo_to_dm_converter.convert_single_file(data_file_content, f, primary_file_original_name)
-
-        # Delete temp files
+        code = (pre_processor_config or {}).get("code")
+        builder = InferenceParamsBuilderRegistry.get_builder(code, self._file_manager)
         try:
-            if os.path.exists(primary_file_path):
-                os.remove(primary_file_path)
-            if os.path.exists(data_file_path):
-                os.remove(data_file_path)
-            # Remove temp directory if empty
-            if os.path.exists(temp_path) and not os.listdir(temp_path):
-                os.rmdir(temp_path)
-        except OSError:
-            pass  # Ignore cleanup errors
-
-        # Convert converted_data to DM Ver 1
-        dm_v2_to_v1_converter = DMV2ToV1Converter(converted_data['dm_json'], 'image')
-        converted_data = dm_v2_to_v1_converter.convert()
-        return converted_data
-
-    def _convert_pascal(self, primary_file_url: str, data_file_url: str, temp_path: str) -> dict:
-        """Convert Pascal format to DM format."""
-        temp_primary_file_path = f'{temp_path}/images/'
-        temp_data_file_path = f'{temp_path}/labels/'
-
-        # Create temp_path directory if not exists
-        os.makedirs(temp_path, exist_ok=True)
-        os.makedirs(temp_primary_file_path, exist_ok=True)
-        os.makedirs(temp_data_file_path, exist_ok=True)
-
-        # Save primary file to temp path
-        primary_filename = os.path.basename(urlparse(primary_file_url).path) or 'primary_file'
-        base_name = os.path.splitext(primary_filename)[0]
-        primary_file_path = os.path.join(temp_primary_file_path, primary_filename)
-
-        response = requests.get(primary_file_url)
-        response.raise_for_status()
-        with open(primary_file_path, 'wb') as f:
-            f.write(response.content)
-
-        # Save data file to temp path with same base name as primary file
-        data_extension = os.path.splitext(os.path.basename(urlparse(data_file_url).path))[1] or '.txt'
-        data_filename = f'{base_name}{data_extension}'
-        data_file_path = os.path.join(temp_data_file_path, data_filename)
-
-        response = requests.get(data_file_url)
-        response.raise_for_status()
-        data_file_content = response.content.decode('utf-8')
-
-        with open(primary_file_path, 'r') as f:
-            yolo_to_dm_converter = PascalToDMConverter(temp_path, False, True)
-            converted_data = yolo_to_dm_converter.convert_single_file(data_file_content, f)
-
-        # Delete temp files
-        try:
-            if os.path.exists(primary_file_path):
-                os.remove(primary_file_path)
-            if os.path.exists(data_file_path):
-                os.remove(data_file_path)
-            # Remove temp directory if empty
-            if os.path.exists(temp_path) and not os.listdir(temp_path):
-                os.rmdir(temp_path)
-        except OSError:
-            pass  # Ignore cleanup errors
-
-        # Convert converted_data to DM Ver 1
-        dm_v2_to_v1_converter = DMV2ToV1Converter(converted_data['dm_json'], 'image')
-        converted_data = dm_v2_to_v1_converter.convert()
-        return converted_data
-
-    def _convert_dm_schema_v1(self, data_file_url: str) -> dict:
-        """Load DM Schema V1 format data directly from URL (no conversion needed)."""
-        response = requests.get(data_file_url)
-        response.raise_for_status()
-        try:
-            json_data = response.json()
-            converted_data = self._normalize_dm_schema_v1_nested_dictionary_keys(json_data)
-            return converted_data
+            json_payload = builder.build(
+                json_payload,
+                primary_file_url,
+                primary_file_name,
+                data_files,
+                pre_processor_params=pre_processor_params,
+                pre_processor_config=pre_processor_config,
+                task_data=task_data,
+            )
         except ValueError as e:
-            raise ValueError(f'Failed to parse JSON response: {str(e)}')
+            self.ctx.log(
+                "inference_missing_required_params",
+                {"builder": type(builder).__name__, "missing": str(e)},
+            )
+            raise
 
-    def _convert_dm_schema_v2(self, data_file_url: str) -> dict:
-        """Convert DM Schema V2 format to DM format."""
-        response = requests.get(data_file_url)
-        response.raise_for_status()
-        json_data = response.json()
-
-        # TODO: params 를 통해 file type 받아서 처리하도록 개선
-        dm_v2_to_v1_converter = DMV2ToV1Converter()
-        converted_data = dm_v2_to_v1_converter.convert(json_data)
-
-        return converted_data
-
-    def convert_data_from_inference(self, data: dict) -> dict:
-        """Convert the data from inference result to a task object.
-
-        Args:
-            data: Converted data.
-
-        Returns:
-            dict: The converted data.
-        """
-        # TODO: params 를 통해 file type 받아서 처리하도록 개선
-        dm_v2_to_v1_converter = DMV2ToV1Converter()
-        converted_data = dm_v2_to_v1_converter.convert(data)
-        return converted_data
-
-    def _normalize_dm_schema_v1_nested_dictionary_keys(self, data):
-        """
-        특정 dictionary의 중첩된 구조에서 "_number" 형태가 없는 키에 번호를 붙여주는 메서드
-
-        처리 대상: extra, relations, annotations, annotationsData, annotationGroups
-        각 dict 내부의 키들에 대해 "_number" 형태가 없으면 추가
-
-        Args:
-            data (dict): 처리할 데이터 딕셔너리
-
-        Returns:
-            dict: 키가 정규화된 새로운 딕셔너리
-        """
-        # 처리 대상 키 목록
-        target_keys = {'extra', 'relations', 'annotations', 'annotationsData', 'annotationGroups'}
-
-        # 깊은 복사로 원본 보존
-        normalized_data = copy.deepcopy(data)
-
-        for main_key in target_keys:
-            if main_key in normalized_data and isinstance(normalized_data[main_key], dict):
-                # 해당 딕셔너리의 키들을 정규화
-                normalized_data[main_key] = self._normalize_dm_schema_v1_keys_with_incremental_numbers(
-                    normalized_data[main_key]
-                )
-
-        return normalized_data
-
-    def _normalize_dm_schema_v1_keys_with_incremental_numbers(self, nested_dict):
-        """
-        딕셔너리 내부의 키들에 순차적으로 번호를 붙이는 함수
-        같은 기본 키가 여러 개 있으면 _1, _2, _3 순으로 번호 증가
-
-        Args:
-            nested_dict (dict): 정규화할 중첩 딕셔너리
-
-        Returns:
-            dict: 키가 정규화된 딕셔너리
-        """
-        if not isinstance(nested_dict, dict):
-            return nested_dict
-
-        # 기본 키별 카운터
-        key_counters = defaultdict(int)
-        normalized_dict = {}
-
-        # 먼저 모든 키를 순회하여 기본 키 추출 및 카운팅
-        base_key_groups = defaultdict(list)
-
-        for key in nested_dict.keys():
-            # "_숫자" 패턴이 있으면 기본 키 추출, 없으면 전체가 기본 키
-            base_key = re.sub(r'_\d+$', '', key)
-            base_key_groups[base_key].append(key)
-
-        # 각 기본 키 그룹별로 순차적으로 번호 할당
-        for base_key, original_keys in base_key_groups.items():
-            for i, original_key in enumerate(original_keys, 1):
-                new_key = f'{base_key}_{i}'
-                normalized_dict[new_key] = nested_dict[original_key]
-
-        return normalized_dict
-
-    def analyze_dm_schema_v1_dictionary_structure(self, data):
-        """
-        딕셔너리 구조를 분석하여 정규화가 필요한 부분을 식별하는 함수
-
-        Args:
-            data (dict): 분석할 데이터
-
-        Returns:
-            dict: 구조 분석 결과
-        """
-        target_keys = {'extra', 'relations', 'annotations', 'annotationsData', 'annotationGroups'}
-        analysis = {'target_sections': {}, 'needs_normalization': {}, 'summary': {}}
-
-        for main_key in target_keys:
-            if main_key in data and isinstance(data[main_key], dict):
-                section_info = {
-                    'total_keys': len(data[main_key]),
-                    'keys_with_number': [],
-                    'keys_without_number': [],
-                    'base_key_counts': defaultdict(int),
-                }
-
-                for key in data[main_key].keys():
-                    if re.search(r'_\d+$', key):
-                        section_info['keys_with_number'].append(key)
-                    else:
-                        section_info['keys_without_number'].append(key)
-
-                    # 기본 키 카운팅
-                    base_key = re.sub(r'_\d+$', '', key)
-                    section_info['base_key_counts'][base_key] += 1
-
-                analysis['target_sections'][main_key] = section_info
-                analysis['needs_normalization'][main_key] = len(section_info['keys_without_number']) > 0 or any(
-                    count > 1 for count in section_info['base_key_counts'].values()
-                )
-
-        # 전체 요약
-        total_sections = len(analysis['target_sections'])
-        sections_needing_norm = sum(analysis['needs_normalization'].values())
-
-        analysis['summary'] = {
-            'total_target_sections': total_sections,
-            'sections_needing_normalization': sections_needing_norm,
-            'normalization_required': sections_needing_norm > 0,
+        return {
+            "model": model_id,
+            "method": "post",
+            "json": json_payload,
         }
 
-        return analysis
+    def _build_json_payload(
+        self,
+        data_type: str | None,
+        primary_file_url: str,
+        pre_processor_params: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        if data_type == "image":
+            payload = {"image_path": primary_file_url}
+        elif data_type == "audio":
+            payload = {"audio_path": primary_file_url}
+        else:
+            self.ctx.log(
+                "inference_unsupported_data_type",
+                {"data_type": data_type},
+            )
+            raise ValueError(f"Unsupported data_type: {data_type}")
 
-    def compare_normalized_dm_schema_v1_before_after(self, original_data, normalized_data):
-        """
-        정규화 전후 비교 함수
-
-        Args:
-            original_data (dict): 원본 데이터
-            normalized_data (dict): 정규화된 데이터
-
-        Returns:
-            dict: 비교 결과
-        """
-        target_keys = {'extra', 'relations', 'annotations', 'annotationsData', 'annotationGroups'}
-        comparison = {}
-
-        for main_key in target_keys:
-            if main_key in original_data and main_key in normalized_data:
-                original_keys = set(original_data[main_key].keys())
-                normalized_keys = set(normalized_data[main_key].keys())
-
-                comparison[main_key] = {
-                    'original_keys': sorted(original_keys),
-                    'normalized_keys': sorted(normalized_keys),
-                    'key_mappings': [],
-                }
-
-                # 키 매핑 생성 (순서 기반)
-                orig_list = list(original_data[main_key].keys())
-                norm_list = list(normalized_data[main_key].keys())
-
-                for orig_key, norm_key in zip(orig_list, norm_list):
-                    comparison[main_key]['key_mappings'].append({
-                        'original': orig_key,
-                        'normalized': norm_key,
-                        'changed': orig_key != norm_key,
-                    })
-
-        return comparison
+        return {**payload, **(pre_processor_params or {})}

@@ -1,37 +1,40 @@
-name: Pre Annotation To Task Plugin
+name: pre-annotation-to-task-v2
 code: pre-annotation-to-task
-version: 0.1.3
-readme: README.md
-description: This is task-pre-annotation plugin
+version: 2.4.14
 category: pre_annotation
-package_manager: pip
+description: pre-annotation-to-task-v2 plugin
 actions:
-  pre_annotation:
-    entrypoint: plugin.pre_annotation.pre_annotate
+  pre_annotate:
+    entrypoint: plugin.pre_annotate.PreAnnotator
+    method: task
   to_task:
-    entrypoint: plugin.to_task.AnnotationToTask
+    entrypoint: plugin.to_task.ToTask
+    method: job
     ui_schema:
-      - $formkit: "radio"
-        name: "schema_to_convert"
-        label: "기존 데이터 스키마"
-        help: "등록할 데이터의 스키마를 선택해주세요."
-        required: True
-        value: "<yolo>"
-        option:
-          - label: "Yolo"
-            value: "yolo"
-          - label: "Coco"
-            value: "coco"
-          - label: "Pascal"
-            value: "pascal"
-          - label: "DM Schema (legacy)"
-            value: "dm_schema_ver_1"
-          - label: "DM Schema"
-            value: "dm_schema_ver_2"
-      - $formkit: "text"
-        name: "yolo_class_names"
-        label: "YOLO 클래스 이름"
-        help: "YOLO 스키마에 해당되는 클래스 이름 목록을 입력하세요 (쉼표로 구분)"
-        if: schema_to_convert == "yolo"
-        value: ""
-
+    - $formkit: radio
+      name: schema_to_convert
+      label: 기존 데이터 스키마
+      help: 등록할 데이터의 스키마를 선택해주세요.
+      required: true
+      value: <yolo>
+      option:
+      - label: Yolo
+        value: yolo
+      - label: Coco
+        value: coco
+      - label: Pascal
+        value: pascal
+      - label: DM Schema (legacy)
+        value: dm_schema_ver_1
+      - label: DM Schema
+        value: dm_schema_ver_2
+      - label: KE Timeseries (시계열)
+        value: ke
+      - label: Any (검증 스킵)
+        value: any
+    - $formkit: text
+      name: yolo_class_names
+      label: YOLO 클래스 이름
+      help: YOLO 스키마에 해당되는 클래스 이름 목록을 입력하세요 (쉼표로 구분)
+      if: schema_to_convert == "yolo"
+      value: ''

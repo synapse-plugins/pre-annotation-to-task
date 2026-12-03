@@ -1,13 +1,15 @@
-[tool.ruff]
-line-length = 120
+[project]
+name = "pre-annotation-to-task"
+version = "2.4.8"
+description = "pre-annotation-to-task-v2 plugin"
+requires-python = ">=3.12"
+dependencies = ["synapse-sdk==2026.2.49"]
 
-[tool.ruff.lint]
-select = ['E', 'F', 'I', 'Q']
-ignore = ['W191', 'E111', 'E114', 'E117', 'D206', 'D300', 'Q000', 'Q001', 'Q002', 'Q003', 'COM812', 'COM819', 'ISC001', 'ISC002']
+[tool.uv]
+index-url = "https://pypi.org/simple"
+no-index = false
+dev-dependencies = ["pytest>=8.0", "ruff>=0.8"]
 
-[tool.ruff.lint.pydocstyle]
-convention = 'google'
-
-[tool.ruff.format]
-quote-style = 'single'
-preview = true
+[[tool.uv.index]]
+url = "https://pypi.org/simple"
+default = true
