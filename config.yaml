@@ -1,6 +1,6 @@
 name: pre-annotation-to-task-v2
 code: pre-annotation-to-task
-version: 2.4.14
+version: 2.4.15
 category: pre_annotation
 description: pre-annotation-to-task-v2 plugin
 actions:

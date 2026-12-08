@@ -7,6 +7,11 @@ and this project adheres to [Calendar Versioning](https://calver.org/) with the 
 
 ## [Unreleased] - yyyy-mm-dd
 
+## [2.4.15] - 2026-12-08
+
+### Fixed
+- 전처리기 플러그인 code 가 `lig-yoloe` 일 때도 yoloe 와 같은 방식으로 요청을 만듭니다. 데이터의 XML 박스를 visual prompt(`prompt_info`)로 넣습니다. LIG 서버는 LIG yoloe 를 `lig-yoloe` 로 따로 등록하는데, 종전에는 이 code 를 모르는 code 로 보고 `prompt_info` 없이 보내 전처리기가 입력 검증에서 거부했습니다.
+
 ## [2.4.14] - 2026-12-03
 
 ### Changed

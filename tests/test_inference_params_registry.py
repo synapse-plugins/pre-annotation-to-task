@@ -29,9 +29,10 @@ class TestInferenceParamsBuilderRegistry:
         builder = InferenceParamsBuilderRegistry.get_builder("unknown_code", mock_file_manager)
         assert isinstance(builder, DefaultInferenceParamsBuilder)
 
-    def test_get_builder_yoloe_returns_yoloe_builder(self, mock_file_manager):
-        """get_builder('yoloe') → YOLOEInferenceParamsBuilder 반환."""
-        builder = InferenceParamsBuilderRegistry.get_builder("yoloe", mock_file_manager)
+    @pytest.mark.parametrize("code", ["yoloe", "lig-yoloe"])
+    def test_get_builder_yoloe_returns_yoloe_builder(self, mock_file_manager, code):
+        """get_builder('yoloe'·'lig-yoloe') → YOLOEInferenceParamsBuilder 반환."""
+        builder = InferenceParamsBuilderRegistry.get_builder(code, mock_file_manager)
         assert isinstance(builder, YOLOEInferenceParamsBuilder)
 
     def test_get_builder_passes_file_manager(self, mock_file_manager):

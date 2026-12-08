@@ -23,6 +23,8 @@ class InferenceParamsBuilderRegistry:
 
     _builders: dict[str, Type[BaseInferenceParamsBuilder]] = {
         "yoloe": YOLOEInferenceParamsBuilder,
+        # LIG fork registered under its own code on the LIG server; same InferenceInput (prompt_info required).
+        "lig-yoloe": YOLOEInferenceParamsBuilder,
         "sam3-sonar": Sam3SonarInferenceParamsBuilder,
     }
 
